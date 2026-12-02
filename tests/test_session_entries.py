@@ -12,7 +12,10 @@ from typing import Any
 import pytest
 from agents.sandbox.entries import LocalDir
 from agents.sandbox.manifest import Manifest
+from docker.errors import DockerException
+from requests.exceptions import RequestException
 
+from strix.config import RuntimeSettings
 from strix.runtime import session_manager
 from strix.runtime.backends import (
     _BACKENDS,
@@ -20,6 +23,7 @@ from strix.runtime.backends import (
     backend_supports_bind_mounts,
     register_backend,
 )
+from strix.runtime.docker_connection import DockerConnectionError, connect_docker
 from strix.runtime.session_manager import (
     build_bind_mounts,
     build_extra_file_archive,
@@ -552,3 +556,305 @@ def test_only_bind_mount_capable_backends_are_registered_as_such() -> None:
     finally:
         _BACKENDS.pop("e2b", None)
         _BIND_MOUNT_BACKENDS.discard("e2b")
+
+
+class _DockerUserSession:
+    def __init__(self, fail_command_prefix: str | None = None) -> None:
+        self.fail_command_prefix = fail_command_prefix
+        self.writes: list[tuple[Path, bytes, str | None]] = []
+        self.execs: list[tuple[tuple[str, ...], bool, str | None]] = []
+
+    async def resolve_exposed_port(self, _port: int) -> _Endpoint:
+        return _Endpoint()
+
+    async def write(self, path: Path, data: io.IOBase, *, user: str | None = None) -> None:
+        self.writes.append((path, data.read(), user))
+
+    async def exec(
+        self,
+        *argv: str,
+        timeout: float | None = None,
+        shell: bool = True,
+        user: str | None = None,
+    ) -> _ExecResult:
+        del timeout
+        self.execs.append((argv, shell, user))
+        if self.fail_command_prefix and argv and argv[0] == self.fail_command_prefix:
+            return _ExecResult(exit_code=1, stderr=b"chown: nope")
+        return _ExecResult(exit_code=0)
+
+
+def _mock_linux_identity(monkeypatch: pytest.MonkeyPatch, uid: int, gid: int) -> None:
+    monkeypatch.setattr(session_manager.sys, "platform", "linux")
+    monkeypatch.setattr(session_manager.os, "getuid", lambda: uid)
+    monkeypatch.setattr(session_manager.os, "getgid", lambda: gid)
+
+
+@pytest.mark.asyncio
+async def test_linux_docker_non_1000_uid_chowns_workspace_and_stages_as_root(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """On Linux with a non-1000 host UID, /workspace is chowned non-recursively
+    as root and extra files are uploaded/unpacked as root via setpriv so
+    staging never races docker-entrypoint.sh."""
+    _mock_linux_identity(monkeypatch, 995, 987)
+    captured: dict[str, Any] = {}
+    fake_session = _DockerUserSession()
+
+    async def _backend(**kwargs: Any) -> tuple[Any, Any]:
+        captured.update(kwargs)
+        return _Client(), fake_session
+
+    monkeypatch.setitem(_BACKENDS, "docker", _backend)
+    monkeypatch.setattr(session_manager, "bootstrap_caido", _no_caido)
+    monkeypatch.setattr(
+        session_manager,
+        "load_settings",
+        lambda: _Settings(runtime=_RuntimeSettings(backend="docker")),
+    )
+
+    scan_id = "linux-docker-995-extra"
+    try:
+        bundle = await session_manager.create_or_reuse(
+            scan_id,
+            image="img",
+            local_sources=[_source("repo", str(tmp_path), read_only=True)],
+            extra_files=[
+                {"workspace_path": "/workspace/.strix/auth/creds.txt", "content": "tok"},
+            ],
+        )
+        await bundle["caido_client"].aclose()
+    finally:
+        await session_manager.cleanup(scan_id)
+
+    manifest = captured["manifest"]
+    assert isinstance(manifest, Manifest)
+    assert manifest.environment.value["STRIX_HOST_UID"] == "995"
+    assert manifest.environment.value["STRIX_HOST_GID"] == "987"
+
+    assert len(fake_session.writes) == 1
+    write_path, archive, write_user = fake_session.writes[0]
+    assert write_path == Path("/workspace/.strix-extra-files.tar")
+    assert write_user == "0"
+    assert _members(archive) == {".strix/auth/creds.txt": b"tok"}
+
+    assert len(fake_session.execs) == 2
+    chown_argv, chown_shell, chown_user = fake_session.execs[0]
+    assert chown_argv == ("chown", "995:987", "/workspace")
+    assert chown_shell is False
+    assert chown_user == "0"
+
+    unpack_argv, unpack_shell, unpack_user = fake_session.execs[1]
+    assert unpack_shell is False
+    assert unpack_user == "0"
+    assert unpack_argv[:2] == ("sh", "-c")
+    assert unpack_argv[3:] == (
+        "sh",
+        "/workspace/.strix-extra-files.tar",
+        "995",
+        "987",
+        "/workspace",
+    )
+    script = unpack_argv[2]
+    assert "-R" not in script
+    assert 'chown "$2:$3" "$4"' in script
+    assert (
+        'setpriv --reuid "$2" --regid "$3" --clear-groups tar --no-same-owner -xf "$1" -C "$4"'
+        in script
+    )
+    assert 'rm -f -- "$1"' in script
+
+
+@pytest.mark.asyncio
+async def test_linux_docker_non_1000_uid_chowns_workspace_without_extra_files(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Even with extra_files=None, /workspace is chowned non-recursively so
+    _spill_to_workspace and agent tools never hit 1000:1000."""
+    _mock_linux_identity(monkeypatch, 995, 987)
+    fake_session = _DockerUserSession()
+
+    async def _backend(**_kwargs: Any) -> tuple[Any, Any]:
+        return _Client(), fake_session
+
+    monkeypatch.setitem(_BACKENDS, "docker", _backend)
+    monkeypatch.setattr(session_manager, "bootstrap_caido", _no_caido)
+    monkeypatch.setattr(
+        session_manager,
+        "load_settings",
+        lambda: _Settings(runtime=_RuntimeSettings(backend="docker")),
+    )
+
+    scan_id = "linux-docker-995-no-extra"
+    try:
+        bundle = await session_manager.create_or_reuse(
+            scan_id,
+            image="img",
+            local_sources=[],
+            extra_files=None,
+        )
+        await bundle["caido_client"].aclose()
+    finally:
+        await session_manager.cleanup(scan_id)
+
+    assert fake_session.writes == []
+    assert fake_session.execs == [(("chown", "995:987", "/workspace"), False, "0")]
+
+
+@pytest.mark.asyncio
+async def test_linux_docker_workspace_chown_failure_tears_down_session(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _mock_linux_identity(monkeypatch, 995, 987)
+    fake_session = _DockerUserSession(fail_command_prefix="chown")
+    fake_client = _Client()
+
+    async def _backend(**_kwargs: Any) -> tuple[Any, Any]:
+        return fake_client, fake_session
+
+    monkeypatch.setitem(_BACKENDS, "docker", _backend)
+    monkeypatch.setattr(session_manager, "bootstrap_caido", _no_caido)
+    monkeypatch.setattr(
+        session_manager,
+        "load_settings",
+        lambda: _Settings(runtime=_RuntimeSettings(backend="docker")),
+    )
+
+    scan_id = "linux-docker-chown-fail"
+    with pytest.raises(RuntimeError, match="chown: nope"):
+        await session_manager.create_or_reuse(
+            scan_id,
+            image="img",
+            local_sources=[],
+            extra_files=None,
+        )
+
+    assert fake_client.deleted == [fake_session]
+    assert scan_id not in session_manager._SESSION_CACHE
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("platform_name", "uid", "gid", "backend_name"),
+    [
+        ("darwin", 995, 987, "docker"),
+        ("linux", 0, 0, "docker"),
+        ("linux", 995, 987, "test-non-docker-995"),
+    ],
+)
+async def test_non_remapped_or_non_docker_leaves_user_unset(
+    monkeypatch: pytest.MonkeyPatch,
+    platform_name: str,
+    uid: int,
+    gid: int,
+    backend_name: str,
+) -> None:
+    """macOS, UID 0, and non-Docker backends never pass ``user='0'``."""
+    monkeypatch.setattr(session_manager.sys, "platform", platform_name)
+    monkeypatch.setattr(session_manager.os, "getuid", lambda: uid)
+    monkeypatch.setattr(session_manager.os, "getgid", lambda: gid)
+    # _Session.write/exec do not accept ``user=`` or ``shell=`` so any pass
+    # raises TypeError immediately.
+    fake_session = _Session()
+
+    async def _backend(**_kwargs: Any) -> tuple[Any, Any]:
+        return _Client(), fake_session
+
+    if backend_name == "docker":
+        monkeypatch.setitem(_BACKENDS, "docker", _backend)
+    else:
+        register_backend(backend_name, _backend, supports_bind_mounts=False)
+    monkeypatch.setattr(session_manager, "bootstrap_caido", _no_caido)
+    monkeypatch.setattr(
+        session_manager,
+        "load_settings",
+        lambda: _Settings(runtime=_RuntimeSettings(backend=backend_name)),
+    )
+
+    scan_id = f"no-remap-{platform_name}-{uid}-{backend_name}"
+    try:
+        bundle = await session_manager.create_or_reuse(
+            scan_id,
+            image="img",
+            local_sources=[],
+            extra_files=[{"workspace_path": "/workspace/.strix/notes.md", "content": "hi"}],
+        )
+        await bundle["caido_client"].aclose()
+    finally:
+        await session_manager.cleanup(scan_id)
+        if backend_name != "docker":
+            _forget_backend(backend_name)
+
+    assert len(fake_session.writes) == 1
+    assert len(fake_session.execs) == 1
+    assert fake_session.execs[0][:2] == ("sh", "-c")
+
+
+def _cached_sandbox_image() -> str | None:
+    image = RuntimeSettings().image
+    try:
+        docker_client = connect_docker()
+    except (DockerConnectionError, DockerException, RequestException, OSError):
+        return None
+    try:
+        docker_client.images.get(image)
+    except (DockerException, RequestException, OSError):
+        return None
+    finally:
+        docker_client.close()
+    return image
+
+
+_LIVE_SANDBOX_IMAGE = _cached_sandbox_image()
+
+
+@pytest.mark.skipif(
+    _LIVE_SANDBOX_IMAGE is None,
+    reason="Docker daemon or cached sandbox image is unavailable",
+)
+@pytest.mark.asyncio
+async def test_live_docker_non_1000_uid_stages_writable_extra_files(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Empirical check against the real sandbox image with STRIX_HOST_UID=995/987."""
+    assert _LIVE_SANDBOX_IMAGE is not None
+    _mock_linux_identity(monkeypatch, 995, 987)
+    monkeypatch.setattr(session_manager, "bootstrap_caido", _no_caido)
+    monkeypatch.setattr(
+        session_manager,
+        "load_settings",
+        lambda: _Settings(runtime=_RuntimeSettings(backend="docker")),
+    )
+
+    scan_id = "live-docker-995-987"
+    try:
+        bundle = await session_manager.create_or_reuse(
+            scan_id,
+            image=_LIVE_SANDBOX_IMAGE,
+            local_sources=[],
+            extra_files=[
+                {"workspace_path": "/workspace/.strix/auth/creds.txt", "content": "ok"},
+            ],
+        )
+        await bundle["caido_client"].aclose()
+        session = bundle["session"]
+        res = await session.exec(
+            "sh",
+            "-c",
+            (
+                'stat -c "%u:%g %n" /workspace /workspace/.strix '
+                "/workspace/.strix/auth /workspace/.strix/auth/creds.txt && "
+                "test -w /workspace && test -w /workspace/.strix/auth/creds.txt"
+            ),
+        )
+        assert res.ok(), res.stderr.decode("utf-8", errors="replace")
+        lines = res.stdout.decode("utf-8", errors="replace").strip().splitlines()
+        assert lines == [
+            "995:987 /workspace",
+            "995:987 /workspace/.strix",
+            "995:987 /workspace/.strix/auth",
+            "995:987 /workspace/.strix/auth/creds.txt",
+        ]
+    finally:
+        await session_manager.cleanup(scan_id)
