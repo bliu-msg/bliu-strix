@@ -51,13 +51,15 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
-import os
 import re
+import tempfile
+import threading
 from pathlib import Path, PurePosixPath
 from typing import Any, cast
 
 
 logger = logging.getLogger(__name__)
+_SARIF_WRITE_LOCK = threading.Lock()
 
 
 SARIF_SCHEMA = "https://json.schemastore.org/sarif-2.1.0.json"
@@ -323,14 +325,24 @@ def write_sarif_report(
         repository_context=repository_context,
         coverage=coverage,
     )
-    tmp_path = output_path.with_name(f"{output_path.name}.{os.getpid()}.tmp")
-    try:
-        with tmp_path.open("w", encoding="utf-8") as sarif_file:
-            json.dump(sarif, sarif_file, ensure_ascii=False, indent=2)
-            sarif_file.write("\n")
-        tmp_path.replace(output_path)  # atomic on the same filesystem
-    finally:
-        tmp_path.unlink(missing_ok=True)
+    with _SARIF_WRITE_LOCK:
+        tmp_path: Path | None = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode="w",
+                encoding="utf-8",
+                dir=output_path.parent,
+                prefix=f"{output_path.name}.",
+                suffix=".tmp",
+                delete=False,
+            ) as sarif_file:
+                tmp_path = Path(sarif_file.name)
+                json.dump(sarif, sarif_file, ensure_ascii=False, indent=2)
+                sarif_file.write("\n")
+            tmp_path.replace(output_path)  # atomic on the same filesystem
+        finally:
+            if tmp_path is not None:
+                tmp_path.unlink(missing_ok=True)
 
 
 def write_sarif(
