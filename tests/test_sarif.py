@@ -244,6 +244,24 @@ def test_write_sarif_replaces_atomically_no_partial_on_reemit(tmp_path: Path) ->
     assert len(_read(tmp_path)["runs"][0]["results"]) == 2
 
 
+def test_write_sarif_concurrent_threads_do_not_collide(tmp_path: Path) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+
+    findings = [_finding(), _finding(id="vuln-0002", cwe="CWE-78")]
+
+    def _emit(idx: int) -> None:
+        write_sarif(tmp_path, findings[: (idx % 2) + 1])
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        list(pool.map(_emit, range(24)))
+
+    leftovers = [p.name for p in tmp_path.iterdir() if p.name != "findings.sarif"]
+    assert leftovers == []
+    doc = _read(tmp_path)
+    assert doc["version"] == "2.1.0"
+    assert len(doc["runs"][0]["results"]) in (1, 2)
+
+
 def _coverage(*entries: dict[str, Any], **overrides: Any) -> dict[str, Any]:
     doc: dict[str, Any] = {
         "entries": list(entries),
