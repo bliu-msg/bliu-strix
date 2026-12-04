@@ -314,3 +314,60 @@ async def test_sdk_session_prep_does_not_wait_for_the_bring_up(backend: _Backend
         assert not session.pending
     finally:
         await session_manager.cleanup(scan_id)
+
+
+@pytest.mark.asyncio
+async def test_deferred_docker_non_1000_uid_stages_and_chowns_before_resolve(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(session_manager.sys, "platform", "linux")
+    monkeypatch.setattr(session_manager.os, "getuid", lambda: 995)
+    monkeypatch.setattr(session_manager.os, "getgid", lambda: 987)
+
+    class _DockerDeferredSession(_Session):
+        def __init__(self) -> None:
+            super().__init__()
+            self.exec_calls: list[tuple[tuple[str, ...], dict[str, Any]]] = []
+            self.write_calls: list[tuple[Path, bytes, dict[str, Any]]] = []
+
+        async def exec(self, *argv: str, timeout: float | None = None, **kw: Any) -> _ExecResult:
+            del timeout
+            self.exec_calls.append((argv, kw))
+            return _ExecResult()
+
+        async def write(self, path: Path, data: io.IOBase, **kw: Any) -> None:
+            self.write_calls.append((path, data.read(), kw))
+
+    class _DockerBackend(_Backend):
+        def __init__(self) -> None:
+            super().__init__()
+            self.session = _DockerDeferredSession()
+
+    fake = _DockerBackend()
+    monkeypatch.setitem(_BACKENDS, "docker", fake)
+    monkeypatch.setattr(session_manager, "bootstrap_caido", _no_caido)
+    monkeypatch.setattr(
+        session_manager,
+        "load_settings",
+        lambda: _Settings(runtime=_RuntimeSettings(backend="docker")),
+    )
+
+    scan_id = "deferred-docker-995"
+    try:
+        bundle = await session_manager.create_or_reuse(
+            scan_id,
+            image="img",
+            local_sources=[],
+            extra_files=[{"workspace_path": "/workspace/.strix/notes.md", "content": "hi"}],
+            defer=True,
+        )
+        fake.gate.set()
+        await asyncio.wait_for(bundle["session"].resolve(), timeout=1)
+        assert len(fake.session.write_calls) == 1
+        assert fake.session.write_calls[0][2] == {"user": "0"}
+        assert fake.session.exec_calls[0][0] == ("chown", "995:987", "/workspace")
+        assert fake.session.exec_calls[0][1] == {"shell": False, "user": "0"}
+        assert len(fake.session.exec_calls) == 2
+        assert fake.session.exec_calls[1][1] == {"shell": False, "user": "0"}
+    finally:
+        await session_manager.cleanup(scan_id)

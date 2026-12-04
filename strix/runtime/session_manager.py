@@ -66,6 +66,17 @@ def _host_identity_env() -> dict[str, str]:
     return {"STRIX_HOST_UID": str(os.getuid()), "STRIX_HOST_GID": str(os.getgid())}
 
 
+def _docker_host_owner(backend_name: str, host_env: dict[str, str]) -> tuple[str, str] | None:
+    """Return ``(uid, gid)`` when Docker host UID remapping is active and non-root."""
+    if backend_name != "docker":
+        return None
+    uid = host_env.get("STRIX_HOST_UID", "").strip()
+    if not uid or uid == "0":
+        return None
+    gid = host_env.get("STRIX_HOST_GID", "").strip() or uid
+    return (uid, gid)
+
+
 def build_bind_mounts(local_sources: list[dict[str, Any]]) -> list[dict[str, Any]]:
     bind_mounts: list[dict[str, Any]] = []
     for src in local_sources:
@@ -204,22 +215,73 @@ def _validated_extra_file(
     return rel, content
 
 
-async def stage_extra_files(session: BaseSandboxSession, archive: bytes) -> None:
+async def _ensure_workspace_owner(session: BaseSandboxSession, owner: tuple[str, str]) -> None:
+    """Set non-recursive ownership on ``/workspace`` for the remapped sandbox user.
+
+    Never use ``-R`` here because local source bind mounts (including
+    read-only mounts) live under ``/workspace/<subdir>``.
+    """
+    uid, gid = owner
+    result = await session.exec(
+        "chown",
+        f"{uid}:{gid}",
+        _WORKSPACE_ROOT,
+        shell=False,
+        user="0",
+    )
+    if not result.ok():
+        stderr = result.stderr.decode("utf-8", errors="replace").strip()
+        raise RuntimeError(
+            f"setting ownership of {_WORKSPACE_ROOT} failed (exit {result.exit_code}): {stderr}"
+        )
+
+
+async def stage_extra_files(
+    session: BaseSandboxSession,
+    archive: bytes,
+    *,
+    owner: tuple[str, str] | None = None,
+) -> None:
     """Upload ``archive`` and unpack it under ``/workspace`` as the sandbox user.
 
     ``--no-same-owner`` keeps ownership with the extracting user even where
     the session runs as root, so the agent user can always write the files.
+    When ``owner`` is ``(uid, gid)`` (Docker with host UID remapping), upload
+    and unpack as root while dropping privileges to ``uid:gid`` via
+    ``setpriv`` so staging never races ``docker-entrypoint.sh``.
     """
-    await session.write(Path(_EXTRA_FILE_ARCHIVE), io.BytesIO(archive))
-    result = await session.exec(
-        "sh",
-        "-c",
-        'tar --no-same-owner -xf "$1" -C "$2" && rm -f -- "$1"',
-        "sh",
-        _EXTRA_FILE_ARCHIVE,
-        _WORKSPACE_ROOT,
-        timeout=_EXTRA_FILE_EXTRACT_TIMEOUT_S,
-    )
+    if owner is None:
+        await session.write(Path(_EXTRA_FILE_ARCHIVE), io.BytesIO(archive))
+        result = await session.exec(
+            "sh",
+            "-c",
+            'tar --no-same-owner -xf "$1" -C "$2" && rm -f -- "$1"',
+            "sh",
+            _EXTRA_FILE_ARCHIVE,
+            _WORKSPACE_ROOT,
+            timeout=_EXTRA_FILE_EXTRACT_TIMEOUT_S,
+        )
+    else:
+        uid, gid = owner
+        await session.write(Path(_EXTRA_FILE_ARCHIVE), io.BytesIO(archive), user="0")
+        result = await session.exec(
+            "sh",
+            "-c",
+            (
+                'chown "$2:$3" "$4" && '
+                'setpriv --reuid "$2" --regid "$3" --clear-groups '
+                'tar --no-same-owner -xf "$1" -C "$4" && '
+                'rm -f -- "$1"'
+            ),
+            "sh",
+            _EXTRA_FILE_ARCHIVE,
+            uid,
+            gid,
+            _WORKSPACE_ROOT,
+            timeout=_EXTRA_FILE_EXTRACT_TIMEOUT_S,
+            shell=False,
+            user="0",
+        )
     if not result.ok():
         stderr = result.stderr.decode("utf-8", errors="replace").strip()
         raise RuntimeError(
@@ -268,6 +330,42 @@ async def _resolve_extra_file_archive(
     return build_extra_file_archive(files, local_sources) if files else None
 
 
+def _build_manifest(
+    *,
+    backend_name: str,
+    local_sources: list[dict[str, Any]],
+    host_env: dict[str, str],
+    container_caido_url: str,
+) -> tuple[list[dict[str, Any]], Manifest]:
+    if backend_supports_bind_mounts(backend_name):
+        bind_mounts = build_bind_mounts(local_sources)
+        entries: dict[str | Path, BaseEntry] = {}
+    else:
+        bind_mounts = []
+        entries = build_manifest_entries(local_sources)
+
+    # Caido runs as an in-container sidecar; HTTP(S) traffic from any
+    # process started via ``session.exec`` (the SDK's Shell tool, etc.)
+    # picks up these env vars automatically. ``NO_PROXY`` keeps the
+    # agent-browser CDP daemon's localhost traffic from looping back
+    # through Caido.
+    manifest = Manifest(
+        entries=entries,
+        environment=Environment(
+            value={
+                "PYTHONUNBUFFERED": "1",
+                "HOST_GATEWAY": "host.docker.internal",
+                **host_env,
+                "http_proxy": container_caido_url,
+                "https_proxy": container_caido_url,
+                "ALL_PROXY": container_caido_url,
+                "NO_PROXY": "localhost,127.0.0.1",
+            },
+        ),
+    )
+    return bind_mounts, manifest
+
+
 async def create_or_reuse(
     scan_id: str,
     *,
@@ -302,32 +400,14 @@ async def create_or_reuse(
     backend_name = load_settings().runtime.backend
     backend = get_backend(backend_name)
 
-    if backend_supports_bind_mounts(backend_name):
-        bind_mounts = build_bind_mounts(local_sources)
-        entries: dict[str | Path, BaseEntry] = {}
-    else:
-        bind_mounts = []
-        entries = build_manifest_entries(local_sources)
-
-    # Caido runs as an in-container sidecar; HTTP(S) traffic from any
-    # process started via ``session.exec`` (the SDK's Shell tool, etc.)
-    # picks up these env vars automatically. ``NO_PROXY`` keeps the
-    # agent-browser CDP daemon's localhost traffic from looping back
-    # through Caido.
+    host_env = _host_identity_env()
+    host_owner = _docker_host_owner(backend_name, host_env)
     container_caido_url = f"http://127.0.0.1:{_CONTAINER_CAIDO_PORT}"
-    manifest = Manifest(
-        entries=entries,
-        environment=Environment(
-            value={
-                "PYTHONUNBUFFERED": "1",
-                "HOST_GATEWAY": "host.docker.internal",
-                **_host_identity_env(),
-                "http_proxy": container_caido_url,
-                "https_proxy": container_caido_url,
-                "ALL_PROXY": container_caido_url,
-                "NO_PROXY": "localhost,127.0.0.1",
-            },
-        ),
+    bind_mounts, manifest = _build_manifest(
+        backend_name=backend_name,
+        local_sources=local_sources,
+        host_env=host_env,
+        container_caido_url=container_caido_url,
     )
 
     logger.info(
@@ -348,10 +428,12 @@ async def create_or_reuse(
             )
         )
         try:
+            if host_owner is not None:
+                await _ensure_workspace_owner(session, host_owner)
             extra_file_archive = await _resolve_extra_file_archive(extra_files, local_sources)
             if extra_file_archive is not None:
                 report("Placing workspace files")
-                await stage_extra_files(session, extra_file_archive)
+                await stage_extra_files(session, extra_file_archive, owner=host_owner)
         except BaseException:
             await _discard_session(client, session)
             raise
